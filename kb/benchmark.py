@@ -36,15 +36,17 @@ def _systems() -> dict:
 
 
 def load_questions() -> list[dict]:
-    return json.loads((config.DATA / "questions.json").read_text())
+    return json.loads((config.DATA / "questions.json").read_text(encoding="utf-8"))
 
 
 # --------------------------------------------------------------------------- metrics
 def page_recall(pages: list[str], gold: list[str]) -> float | None:
     """Fraction of gold pages that appear in `pages`. None when there are no gold pages
     (unanswerable questions), so they do not distort the average."""
-    # Part 7 — TODO: recall over gold pages, None for empty gold
-    raise NotImplementedError("TODO(Part 7): recall over gold pages, None for empty gold")
+    if not gold:
+        return None
+    gold_set = set(gold)
+    return len(gold_set & set(pages)) / len(gold_set)
 
 
 JUDGE_SYSTEM = """You grade answers about a software SDK against a reference answer.
@@ -64,8 +66,25 @@ def judge(q: dict, answer: str) -> dict:
     """LLM-as-judge on the strong tier. Returns {"score": float in {0, 0.5, 1}, "reason": str}.
     Shortcut without an LLM call: for an unanswerable question, an answer containing ABSTAIN
     scores 1. Clamp anything unexpected to the nearest allowed value."""
-    # Part 7 — TODO: abstention shortcut, prompt, parse, clamp
-    raise NotImplementedError("TODO(Part 7): abstention shortcut, prompt, parse, clamp")
+    if q["type"] == "unanswerable" and ABSTAIN in answer.lower():
+        return {"score": 1.0, "reason": "abstained on an unanswerable question (no judge call)"}
+
+    prompt = (
+        f"Question: {q['question']}\n"
+        f"Reference answer: {q.get('expected', '')}\n"
+        f"Candidate answer: {answer}\n\n"
+        "Reply with the JSON object."
+    )
+    text = llm.chat(prompt, system=JUDGE_SYSTEM, tier="strong", max_tokens=200)
+    raw = llm.parse_json(text, default={})
+    if not isinstance(raw, dict):
+        raw = {}
+    try:
+        score = float(raw.get("score", 0))
+    except (TypeError, ValueError):
+        score = 0.0
+    score = min((0.0, 0.5, 1.0), key=lambda allowed: abs(allowed - score))   # clamp to the rubric
+    return {"score": score, "reason": str(raw.get("reason") or "").strip()}
 
 
 # --------------------------------------------------------------------------- run

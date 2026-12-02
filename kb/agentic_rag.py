@@ -84,8 +84,37 @@ def _context(evidence: dict[str, dict]) -> str:
 def judge(question: str, evidence: dict[str, dict], history: list[dict]) -> dict:
     """Ask the fast model for a sufficiency verdict + next action. Always returns a dict with
     keys sufficient (bool), missing (str), action (str), arg (str)."""
-    # Part 3 — TODO: build the prompt (question, evidence, previous actions), call llm.chat with
-    raise NotImplementedError("TODO(Part 3): build the prompt (question, evidence, previous actions), call llm.chat with")
+    slugs = sorted({c["slug"] for c in evidence.values()})
+    prev = "\n".join(f"- {h['action']}: {h['arg']}" for h in history) or "(none)"
+    prompt = (
+        f"Question: {question}\n\n"
+        f"Evidence collected so far (slugs: {', '.join(slugs) or 'none'}):\n"
+        f"{_context(evidence) or '(no evidence yet)'}\n\n"
+        f"Previous actions (do NOT repeat them):\n{prev}\n\n"
+        "Reply with the JSON object."
+    )
+    text = llm.chat(prompt, system=JUDGE_SYSTEM, tier="fast", max_tokens=300)
+    raw = llm.parse_json(text, default={})
+    if not isinstance(raw, dict):
+        raw = {}
+
+    sufficient = raw.get("sufficient", False)
+    if isinstance(sufficient, str):
+        sufficient = sufficient.strip().lower() in ("true", "yes", "1")
+    sufficient = bool(sufficient)
+
+    action = str(raw.get("action", "")).strip()
+    if action not in TOOLS and action != "answer":
+        action = "answer"                     # unknown action: treat as a final answer
+    if sufficient:
+        action = "answer"
+
+    return {
+        "sufficient": sufficient,
+        "missing": str(raw.get("missing") or "").strip(),
+        "action": action,
+        "arg": str(raw.get("arg") or "").strip(),
+    }
 
 
 def answer(question: str, max_steps: int = 4) -> dict:
@@ -98,8 +127,33 @@ def answer(question: str, max_steps: int = 4) -> dict:
     3. generate(question, context). Record whether the last verdict was sufficient: that is the
        signal for *selective generation* (you may abstain when it is False).
     """
-    # Part 3 — TODO: implement the loop described above
-    raise NotImplementedError("TODO(Part 3): implement the loop described above")
+    evidence: dict[str, dict] = {}
+    for it in tool_search(question):
+        evidence.setdefault(it["id"], it)
+    trace: list[dict] = []
+
+    for _ in range(max_steps):
+        verdict = judge(question, evidence, trace)
+        verdict["added"] = 0
+        trace.append(verdict)
+        if verdict["action"] == "answer" or not verdict["arg"]:
+            break
+        new = [it for it in TOOLS[verdict["action"]](verdict["arg"]) if it["id"] not in evidence]
+        verdict["added"] = len(new)
+        if not new:                           # stuck: the action added no new evidence
+            break
+        evidence.update({it["id"]: it for it in new})
+
+    context = _context(evidence)
+    sufficient = bool(trace and trace[-1]["sufficient"])
+    return {
+        "answer": generate(question, context),
+        "pages": list(dict.fromkeys(c["slug"] for c in evidence.values())),
+        "steps": len(trace),
+        "sufficient": sufficient,
+        "trace": trace,
+        "context_tokens": llm.approx_tokens(context),
+    }
 
 
 if __name__ == "__main__":

@@ -86,8 +86,24 @@ def page_notes(page: dict) -> dict:
     """Summary, topics (filtered to TOPICS, default ['examples'] for example pages else
     ['getting-started']) and facts (list of str) for one page. Use the fast tier.
     Send the page as 'Title / slug / section / markdown (first ~6000 chars)' plus the topic list."""
-    # Part 4 — TODO: prompt the fast model with NOTES_SYSTEM, parse JSON, validate topics
-    raise NotImplementedError("TODO(Part 4): prompt the fast model with NOTES_SYSTEM, parse JSON, validate topics")
+    topic_list = "\n".join(f"- {t}: {desc}" for t, desc in TOPICS.items())
+    prompt = (
+        f"Title: {page['title']}\n"
+        f"Slug: {page['slug']}\n"
+        f"Section: {page.get('section', '')}\n\n"
+        f"Markdown (first 6000 characters):\n{page['markdown'][:6000]}\n\n"
+        f"Topic ids you may use:\n{topic_list}"
+    )
+    text = llm.chat(prompt, system=NOTES_SYSTEM, tier="fast", max_tokens=900)
+    raw = llm.parse_json(text, default={})
+    if not isinstance(raw, dict):
+        raw = {}
+
+    topics = [t for t in raw.get("topics") or [] if isinstance(t, str) and t in TOPICS][:3]
+    if not topics:
+        topics = ["examples"] if page.get("section") == "examples" else ["getting-started"]
+    facts = [str(f).strip() for f in raw.get("facts") or [] if str(f).strip()][:10]
+    return {"summary": str(raw.get("summary") or "").strip(), "topics": topics, "facts": facts}
 
 
 def enrich(pages: list[dict]) -> dict[str, dict]:
@@ -115,8 +131,33 @@ def find_near_duplicates(pages: list[dict], threshold: float = 0.5) -> dict[str,
     (so timeline-js-* wins over timeline-react-*). Compare only pages from different sections
     to keep it fast. Never map a canonical page to something else.
     """
-    # Part 4 — TODO: pairwise Jaccard on shingles across sections
-    raise NotImplementedError("TODO(Part 4): pairwise Jaccard on shingles across sections")
+    sh = [(p["slug"], p["section"], shingles(p["markdown"])) for p in pages]
+    pairs = []
+    for i in range(len(sh)):
+        for j in range(i + 1, len(sh)):
+            (s1, sec1, a), (s2, sec2, b) = sh[i], sh[j]
+            if sec1 == sec2 or not a or not b:
+                continue
+            jac = len(a & b) / len(a | b)
+            if jac >= threshold:
+                pairs.append((-jac, *sorted((s1, s2))))
+    pairs.sort()
+
+    mapping: dict[str, str] = {}
+    canonicals: set[str] = set()
+
+    def root(slug: str) -> str:
+        while slug in mapping:
+            slug = mapping[slug]
+        return slug
+
+    for _, a, b in pairs:
+        keep, drop = root(a), root(b)
+        if keep == drop or drop in canonicals:   # never turn a canonical page into a duplicate
+            continue
+        mapping[drop] = keep
+        canonicals.add(keep)
+    return mapping
 
 
 # ------------------------------------------------------------------ 3. compile
@@ -127,8 +168,20 @@ def compile_topic(topic: str, member_facts: list[tuple[str, str]], related_facts
     member_facts / related_facts: [(slug, fact)]. Related facts come from pages NOT tagged with this
     topic; they are what lets the compiler notice cross-page conflicts. duplicates: [(dup, canonical)].
     """
-    # Part 4 — TODO: format the facts by source, call the strong model
-    raise NotImplementedError("TODO(Part 4): format the facts by source, call the strong model")
+    member_lines = "\n".join(f"[{slug}] {fact}" for slug, fact in member_facts) or "(none)"
+    related_lines = "\n".join(f"[{slug}] {fact}" for slug, fact in related_facts) or "(none)"
+    dup_lines = "\n".join(f"- {dup} is a copy of {canon}; cite {canon}, not {dup}" for dup, canon in duplicates)
+    prompt = (
+        f"Topic id: {topic}\n"
+        f"Topic description: {TOPICS.get(topic, topic)}\n\n"
+        f"Facts from pages tagged with this topic:\n{member_lines}\n\n"
+        f"Related facts from other pages (use them for the Conflicts section when they disagree):\n"
+        f"{related_lines}\n\n"
+        f"Duplicate pages:\n{dup_lines or '(none)'}\n\n"
+        "Write the article now."
+    )
+    text = llm.chat(prompt, system=COMPILE_SYSTEM, tier="strong", max_tokens=2000)
+    return text.strip()
 
 
 def build(limit: int | None = None) -> dict:

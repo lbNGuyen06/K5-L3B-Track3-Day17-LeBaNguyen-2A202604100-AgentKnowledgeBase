@@ -13,12 +13,12 @@ from __future__ import annotations
 
 import argparse
 import re
-from collections import deque
+from collections import Counter, deque
 from functools import lru_cache
 
 from . import llm
 from .flat_rag import generate
-from .graph_build import canon, load
+from .graph_build import ENTITY_TYPES, canon, load
 from .retriever import get_retriever, tokenize
 
 SKIP_RELATIONS = {"IN_SECTION", "NEXT", "MEMBER_OF"}   # structural: they connect everything to everything
@@ -30,6 +30,12 @@ MAX_PAGES = 6
 @lru_cache(maxsize=1)
 def graph():
     return load()
+
+
+@lru_cache(maxsize=1)
+def _retriever():
+    """get_retriever() rebuilds every chunk and the BM25 index on each call, so build it once."""
+    return get_retriever()
 
 
 def _label(g, n: str) -> str:
@@ -44,8 +50,33 @@ def seeds(question: str, g=None, k_pages: int = 3) -> list[str]:
       2. the pages of the top-`k_pages` BM25 chunks for the question ("page:<slug>").
     """
     g = g or graph()
-    # Part 6 — TODO: label match in the question + BM25 page seeds
-    raise NotImplementedError("TODO(Part 6): label match in the question + BM25 page seeds")
+    # 1) entity / symbol labels named in the question, longest label first. A matched span is blanked
+    #    out so that "map" does not also match inside "map mode".
+    text = " " + re.sub(r"\s+", " ", question.lower()) + " "
+    labels = []
+    for n, d in g.nodes(data=True):
+        if d.get("type") != "Symbol" and d.get("type") not in ENTITY_TYPES:
+            continue
+        key = canon(d.get("label", ""))
+        if not key or (" " not in key and "." not in key and len(key) < 4):
+            continue
+        labels.append((len(key), key, n))
+
+    found: list[str] = []
+    for _, key, n in sorted(labels, reverse=True):
+        pattern = r"(?<![\w.])" + re.escape(key) + r"(?![\w])"
+        match = re.search(pattern, text)
+        if match:
+            text = text[:match.start()] + " " * (match.end() - match.start()) + text[match.end():]
+            if n not in found:
+                found.append(n)
+
+    # 2) pages that BM25 ranks highest for the question
+    for hit in _retriever().search(question, k_pages):
+        page_id = f"page:{hit['slug']}"
+        if page_id in g and page_id not in found:
+            found.append(page_id)
+    return found
 
 
 # --------------------------------------------------------------------------- expand
@@ -55,8 +86,30 @@ def expand(g, start: list[str], hops: int = 2) -> tuple[set[str], list[tuple]]:
     A node with total degree > HUB_DEGREE may be reached but is not expanded further
     (seeds are always expanded). Returns (visited nodes, list of traversed edges as
     (u, v, data) tuples, each edge once)."""
-    # Part 6 — TODO: BFS over in+out edges with relation filter and hub cut-off
-    raise NotImplementedError("TODO(Part 6): BFS over in+out edges with relation filter and hub cut-off")
+    seed_set = {n for n in start if n in g}
+    visited = set(seed_set)
+    queue = deque((n, 0) for n in seed_set)
+    edges: list[tuple] = []
+    seen_edges: set[tuple] = set()
+    while queue:
+        node, depth = queue.popleft()
+        if depth >= hops:
+            continue
+        if node not in seed_set and g.degree(node) > HUB_DEGREE:
+            continue                              # hub: reached already, but do not walk through it
+        incident = [(node, v, k, d) for _, v, k, d in g.out_edges(node, keys=True, data=True)]
+        incident += [(u, node, k, d) for u, _, k, d in g.in_edges(node, keys=True, data=True)]
+        for u, v, k, d in incident:
+            if d.get("relation") in SKIP_RELATIONS:
+                continue
+            if (u, v, k) not in seen_edges:
+                seen_edges.add((u, v, k))
+                edges.append((u, v, d))
+            other = v if u == node else u
+            if other not in visited:
+                visited.add(other)
+                queue.append((other, depth + 1))
+    return visited, edges
 
 
 # --------------------------------------------------------------------------- textualize
@@ -77,8 +130,45 @@ def textualize(g, question: str, nodes: set[str], edges: list[tuple]) -> tuple[s
       cite them, keep MAX_PAGES, and add the best BM25 chunk *from that page* for the question.
       Format passages as "[slug] text" so generate() can cite them.
     """
-    # Part 6 — TODO: rank + format facts, then attach one passage per top page
-    raise NotImplementedError("TODO(Part 6): rank + format facts, then attach one passage per top page")
+    qtokens = set(tokenize(question))
+    kept = [(u, v, d) for u, v, d in edges
+            if d.get("layer") == "llm" or d.get("relation") in {"RELATED", "LINKS_TO", "MENTIONS"}]
+    kept.sort(key=lambda e: -_edge_score(e[2], qtokens, g, e[0], e[1]))
+    kept = kept[:MAX_FACTS]
+
+    def cite(u: str, v: str, d: dict) -> str:
+        if d.get("layer") == "llm":
+            return d.get("source", "")
+        for n in (u, v):
+            if n.startswith("page:"):
+                return n[len("page:"):]
+        return d.get("source", "")
+
+    lines, cited = [], Counter()
+    for u, v, d in kept:
+        slug = cite(u, v, d)
+        if d.get("layer") == "llm":
+            lines.append(f'{_label(g, u)} -[{d["relation"]}]-> {_label(g, v)}  [{slug}] "{d.get("evidence", "")}"')
+        else:
+            lines.append(f"{_label(g, u)} -[{d['relation']}]-> {_label(g, v)}  [{slug}]")
+        if slug:
+            cited[slug] += 1
+
+    reached = {n[len("page:"):] for n in nodes if n.startswith("page:")}
+    top = [s for s, _ in sorted(((s, c) for s, c in cited.items() if s in reached),
+                                key=lambda x: (-x[1], x[0]))][:MAX_PAGES]
+
+    r = _retriever()
+    scores = r.bm25.scores(tokenize(question))
+    best: dict[str, int] = {}
+    for i, c in enumerate(r.chunks):
+        if c["slug"] in top and (c["slug"] not in best or scores[i] > scores[best[c["slug"]]]):
+            best[c["slug"]] = i
+    passages = [f"[{s}] {r.chunks[best[s]]['text']}" for s in top if s in best]
+
+    context = ("Facts:\n" + ("\n".join(lines) or "(none)")
+               + "\n\nPassages:\n" + ("\n\n".join(passages) or "(none)"))
+    return context, top
 
 
 # --------------------------------------------------------------------------- answer
